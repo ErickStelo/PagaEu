@@ -1291,6 +1291,7 @@ async function sincronizarContadorPrimeiraNotificacao(cliente: Cliente, cobranca
 }
 
 export async function enviarNotificacoesCobrancaDevidas(app: App, agora = app.clock()): Promise<void> {
+  const { cobrancaSuspensaPorPixSemDono } = await import('./conciliacaoPix.ts');
   const abertas = await consultar<{ id: string; pessoa_id: string }>(
     app.pool,
     `SELECT id, pessoa_id FROM cobranca WHERE status = 'aberta'`,
@@ -1308,6 +1309,7 @@ export async function enviarNotificacoesCobrancaDevidas(app: App, agora = app.cl
         let pix = await ultimoPix(cliente, cobranca.id);
         if (!pessoa || !pix?.copia_e_cola) return;
         if (pix.status_local === 'emitindo' || pix.status_local === 'falha_emissao') return;
+        if (await cobrancaSuspensaPorPixSemDono(cliente, cobranca.id)) return;
         pix = await sincronizarContadorPrimeiraNotificacao(cliente, cobranca.id, pix);
         const vence = vencimentoParaAvisos(detalhe, pessoa);
         const devidas = notificacoesCobrancaDevidas(
@@ -1338,6 +1340,7 @@ export async function enviarNotificacoesCobrancaDevidas(app: App, agora = app.cl
 }
 
 export async function enviarInadimplenciasDevidas(app: App, agora = app.clock()): Promise<void> {
+  const { cobrancaSuspensaPorPixSemDono } = await import('./conciliacaoPix.ts');
   const abertas = await consultar<{ id: string; pessoa_id: string }>(
     app.pool,
     `SELECT id, pessoa_id FROM cobranca WHERE status = 'aberta'`,
@@ -1364,6 +1367,7 @@ export async function enviarInadimplenciasDevidas(app: App, agora = app.clock())
               diasAposCobranca: pessoa.dias_aviso_inadimplencia,
             });
         if (agora.getTime() < limite.getTime()) return;
+        if (await cobrancaSuspensaPorPixSemDono(cliente, cobranca.id)) return;
         await enviarMensagem(app, cliente, cobranca.id, 'inadimplencia', agora);
         await transacao(cliente, async () => {
           await cliente.query('UPDATE pix SET aviso_inadimplencia_em = $2 WHERE id = $1 AND aviso_inadimplencia_em IS NULL', [pix.id, agora]);

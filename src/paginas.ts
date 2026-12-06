@@ -1159,6 +1159,7 @@ function linhaQuemDeve(cartao: CartaoPessoa, csrfToken: string): string {
     cartao.alertaItensPagos ? `Inclui itens já pagos por um PIX antigo${cartao.linhasAfetadas.length ? `: ${cartao.linhasAfetadas.join(', ')}` : ''}.` : '',
     cartao.excedente ? 'Pagamento excedente.' : '',
     cartao.divergencia ? 'Divergência de valor.' : '',
+    cartao.avisosSuspensos ? 'Avisos suspensos enquanto houver Pix sem dono deste valor.' : '',
   ].filter(Boolean);
   const idModal = cartao.cobrancaId ? `modal-reenviar-cobranca-${cartao.cobrancaId}` : '';
   const podeReenviar = Boolean(cartao.cobrancaId && (cartao.podeEmail || cartao.podeWhatsapp));
@@ -1638,6 +1639,7 @@ export function paginaDetalhe(detalhe: Detalhe, csrfToken: string, motivo = ''):
     <p class="sub"><a href="/pessoas/${e(detalhe.pessoaId)}">${e(detalhe.pessoa)}</a> · ${tagStatus(detalhe.status)} · ${e(detalhe.origem)}${detalhe.pagaEm ? ` · paga em ${e(formatarDataHora(detalhe.pagaEm))} (${e(detalhe.origemBaixa)})` : ''}</p></div>
     <p class="dinheiro">Total ${formatarReais(detalhe.total)}</p></div>
     ${detalhe.alerta || afetadas ? `<p class="alerta">A vigente inclui itens já pagos por um PIX antigo${afetadas ? `: ${e(afetadas)}` : ''}.</p>` : ''}
+    ${detalhe.avisosSuspensos ? '<p class="alerta">O aviso de inadimplência e o reenvio da cobrança ficam suspensos enquanto houver Pix sem dono deste valor.</p>' : ''}
     ${eventos ? `<ul>${eventos}</ul>` : ''}
     ${detalhe.motivoCancelamento ? `<p>Cancelada em ${e(detalhe.canceladaEm ? formatarDataHora(detalhe.canceladaEm) : '')}. Motivo: ${e(detalhe.motivoCancelamento)}</p>` : ''}
     <div class="ficha">

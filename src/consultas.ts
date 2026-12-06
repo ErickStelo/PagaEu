@@ -1,5 +1,6 @@
 import type { App } from './app.ts';
 import { principalDaPessoa, vigenteDaPessoa } from './cobrancas.ts';
+import { valoresComPixSemDono } from './conciliacaoPix.ts';
 import { consultar } from './db.ts';
 import { acoesDisponiveis, type StatusCobranca, type StatusPix } from './domain/acoes.ts';
 import { diaEfetivo, diasInteirosDesde, formatarCompetencia, partesNoFuso, rotuloVencimentoCivil } from './domain/calendar.ts';
@@ -28,10 +29,12 @@ export type CartaoPessoa = {
   linhasAfetadas: string[];
   excedente: boolean;
   divergencia: boolean;
+  avisosSuspensos: boolean;
 };
 
 export async function montarPainel(app: App, agora = app.clock()): Promise<CartaoPessoa[]> {
   const hoje = partesNoFuso(agora);
+  const valoresSuspensos = await valoresComPixSemDono(app.pool);
   const pessoas = await consultar<Pessoa>(app.pool, 'SELECT * FROM pessoa ORDER BY nome, id');
   const cartoes: CartaoPessoa[] = [];
   for (const pessoa of pessoas) {
@@ -77,6 +80,8 @@ export async function montarPainel(app: App, agora = app.clock()): Promise<Carta
       ? situacaoCobranca({ status: recente.status, pixStatus: ultimo?.status_local ?? null, pixVenceEm: ultimo?.vence_em ?? null }, agora) ?? 'sem_cobranca'
       : 'sem_cobranca';
     const pixTexto = textoPix(recente, ativo, agora);
+    const valorCentavos = linhas.reduce((soma, linha) => soma + linha.valor_centavos, 0);
+    const avisosSuspensos = recente?.status === 'aberta' && valoresSuspensos.has(valorCentavos);
     const indicador = (canal: 'email' | 'whatsapp'): Indicador => {
       const envio = envios.find((item) => item.canal === canal);
       if (!envio) return null;
@@ -86,19 +91,20 @@ export async function montarPainel(app: App, agora = app.clock()): Promise<Carta
       pessoa,
       diaEfetivo: diaEfetivo(pessoa.dia_cobranca, hoje.year, hoje.month),
       competencia: recente ? formatarCompetencia(recente.competencia_ano, recente.competencia_mes) : null,
-      valorCentavos: linhas.reduce((soma, linha) => soma + linha.valor_centavos, 0),
+      valorCentavos,
       cobrancaId: recente?.id ?? null,
       situacao,
       pixTexto,
       copiaPix: ativo?.copia_e_cola ?? null,
-      podeEmail: Boolean(ativo?.copia_e_cola && recente?.status === 'aberta' && recente.canal_email_selecionado),
-      podeWhatsapp: Boolean(ativo?.copia_e_cola && recente?.status === 'aberta' && recente.canal_whatsapp_selecionado),
+      podeEmail: Boolean(ativo?.copia_e_cola && recente?.status === 'aberta' && recente.canal_email_selecionado) && !avisosSuspensos,
+      podeWhatsapp: Boolean(ativo?.copia_e_cola && recente?.status === 'aberta' && recente.canal_whatsapp_selecionado) && !avisosSuspensos,
       email: indicador('email'),
       whatsapp: indicador('whatsapp'),
       alertaItensPagos: Boolean(recente?.alerta_itens_ja_pagos) || afetadas.length > 0,
       linhasAfetadas: afetadas.map((linha) => `${linha.descricao} (${formatarCompetencia(linha.ano, linha.mes)})`),
       excedente: eventos.some((evento) => evento.efeito === 'excedente'),
       divergencia: eventos.some((evento) => evento.efeito === 'divergencia_valor'),
+      avisosSuspensos,
     });
   }
   return cartoes;
@@ -285,6 +291,7 @@ export async function listarHistorico(
       )
     : [];
   const origemNome: Record<string, string> = { job: 'Job', manual: 'Manual', lote: 'Lote' };
+  const valoresSuspensos = await valoresComPixSemDono(app.pool);
   return linhas.map((linha) => {
     const indicador = (canal: 'email' | 'whatsapp'): Indicador => {
       const envio = envios.find((item) => item.cobranca_id === linha.id && item.canal === canal);
@@ -310,8 +317,8 @@ export async function listarHistorico(
       email: indicador('email'),
       whatsapp: indicador('whatsapp'),
       copiaPix: linha.copia_e_cola,
-      podeEmail: Boolean(linha.copia_e_cola && linha.status === 'aberta' && linha.canal_email_selecionado),
-      podeWhatsapp: Boolean(linha.copia_e_cola && linha.status === 'aberta' && linha.canal_whatsapp_selecionado),
+      podeEmail: Boolean(linha.copia_e_cola && linha.status === 'aberta' && linha.canal_email_selecionado) && !valoresSuspensos.has(linha.total),
+      podeWhatsapp: Boolean(linha.copia_e_cola && linha.status === 'aberta' && linha.canal_whatsapp_selecionado) && !valoresSuspensos.has(linha.total),
     };
   });
 }
@@ -356,6 +363,7 @@ export type Detalhe = {
   eventos: { efeito: string; valorCentavos: number; recebidoEm: Date }[];
   acoes: ReturnType<typeof acoesDisponiveis>;
   podeReenviar: Record<string, boolean>;
+  avisosSuspensos: boolean;
 };
 
 export type LinhaAvulsa = {
@@ -476,6 +484,8 @@ export async function detalharCobranca(app: App, id: string): Promise<Detalhe | 
   });
   const tipos = ['cobranca', 'confirmacao', 'inadimplencia'] as const;
   const canais = ['email', 'whatsapp'] as const;
+  const total = linhas.reduce((soma, linha) => soma + linha.valor_centavos, 0);
+  const avisosSuspensos = cobranca.status === 'aberta' && (await valoresComPixSemDono(app.pool)).has(total);
   const indicadores = tipos.flatMap((tipo) =>
     canais.map((canal) => {
       const tentativas = envios.filter((envio) => envio.tipo === tipo && envio.canal === canal);
@@ -483,8 +493,8 @@ export async function detalharCobranca(app: App, id: string): Promise<Detalhe | 
       const selecionado = canal === 'email' ? cobranca.canal_email_selecionado : cobranca.canal_whatsapp_selecionado;
       const pode = selecionado && (
         (tipo === 'confirmacao' && cobranca.status === 'paga')
-        || (tipo === 'cobranca' && cobranca.status === 'aberta' && Boolean(ativo))
-        || (tipo === 'inadimplencia' && cobranca.status === 'aberta')
+        || (tipo === 'cobranca' && cobranca.status === 'aberta' && Boolean(ativo) && !avisosSuspensos)
+        || (tipo === 'inadimplencia' && cobranca.status === 'aberta' && !avisosSuspensos)
       );
       return {
         tipo,
@@ -514,7 +524,8 @@ export async function detalharCobranca(app: App, id: string): Promise<Detalhe | 
     origemBaixa: cobranca.origem_baixa,
     canceladaEm: cobranca.cancelada_em,
     motivoCancelamento: cobranca.motivo_cancelamento,
-    total: linhas.reduce((soma, linha) => soma + linha.valor_centavos, 0),
+    total,
+    avisosSuspensos,
     alerta: cobranca.alerta_itens_ja_pagos,
     linhasAfetadas: await linhasAfetadas(app, cobranca.id),
     linhas: linhas.map((linha) => ({

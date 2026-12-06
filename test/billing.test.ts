@@ -22,6 +22,7 @@ import { CORPO_COBRANCA } from '../src/domain/template.ts';
 import { executarAgendado, executarConciliacaoAutomatica, executarJobDiario } from '../src/job.ts';
 import { criarPessoa, definirAtiva, obterPessoa, salvarItem, atualizarPessoa } from '../src/pessoas.ts';
 import { conciliarPixNativos, ligarPixSemDono, listarPixSemDono } from '../src/conciliacaoPix.ts';
+import { reenviarCanais } from '../src/mensagens.ts';
 import { csrf, encerrar, evolution, fixar, limpar, mp, ouvir, poolFora, preparar, SessaoHttp, totalCentavos, agora, app, correio, usarPixNativo } from './suporte.ts';
 
 type CobrancaLinha = {
@@ -324,6 +325,90 @@ test('dois Pix do mesmo valor ficam sem dono até o clique na cobrança', async 
   assert.equal((await listarPixSemDono(app())).length, 0);
   const outroValor = await ligarPixSemDono(app(), 'mp-gabriel', gustavo.cobrancaId, agora);
   assert.equal(outroValor.ok, false);
+});
+
+test('Pix sem dono suspende aviso e reenvio até sobrar cobrança sem esse Pix', async () => {
+  await usarPixNativo('erick@example.com');
+  fixar(sp(2026, 6, 1));
+  async function pessoaDe(nome: string, email: string, whatsapp: string, valorCentavos: number): Promise<string> {
+    const pessoa = await criarPessoa(app(), { nome, email, whatsapp, diaCobranca: 1 });
+    if (!pessoa.ok) throw new Error(pessoa.aviso);
+    const item = await salvarItem(app(), pessoa.id, null, {
+      descricao: 'Mensalidade',
+      valorCentavos,
+      inicioAno: 2026,
+      inicioMes: 6,
+      fimAno: 2026,
+      fimMes: 6,
+    });
+    if (!item.ok) throw new Error(item.aviso);
+    return pessoa.id;
+  }
+  async function enviosDe(cobrancaId: string, tipo: string): Promise<number> {
+    const resultado = await app().pool.query<{ n: number }>(
+      'SELECT COUNT(*)::int AS n FROM envio WHERE cobranca_id = $1 AND tipo = $2',
+      [cobrancaId, tipo],
+    );
+    return resultado.rows[0]?.n ?? 0;
+  }
+  const ritaId = await pessoaDe('Rita', 'rita@example.com', '11930001111', 900);
+  const saraId = await pessoaDe('Sara', 'sara@example.com', '11930002222', 900);
+  const taisId = await pessoaDe('Tais', 'tais@example.com', '11930003333', 900);
+  const unoId = await pessoaDe('Uno', 'uno@example.com', '11930004444', 1_000);
+  const rita = exigir(await gerarCobranca(app(), ritaId, 2026, 6, 'manual', agora));
+  const sara = exigir(await gerarCobranca(app(), saraId, 2026, 6, 'manual', agora));
+  const tais = exigir(await gerarCobranca(app(), taisId, 2026, 6, 'manual', agora));
+  const uno = exigir(await gerarCobranca(app(), unoId, 2026, 6, 'manual', agora));
+  const cobrancasRita = await enviosDe(rita.cobrancaId, 'cobranca');
+  mp.entradasPix = [
+    { id: 'mp-rita', valorCentavos: 900, txid: null, dateApproved: sp(2026, 6, 1, 8) },
+    { id: 'mp-sara', valorCentavos: 900, txid: null, dateApproved: sp(2026, 6, 1, 8, 30) },
+  ];
+  const consulta = await conciliarPixNativos(app(), agora);
+  assert.equal(consulta.conciliadas, 0);
+  assert.equal(consulta.semDono, 2);
+
+  fixar(sp(2026, 6, 13));
+  await executarJobDiario(app(), agora);
+  for (const cobrancaId of [rita.cobrancaId, sara.cobrancaId, tais.cobrancaId]) {
+    assert.equal(await enviosDe(cobrancaId, 'inadimplencia'), 0);
+    assert.equal(await enviosDe(cobrancaId, 'cobranca'), cobrancasRita);
+  }
+  assert.equal(await enviosDe(uno.cobrancaId, 'inadimplencia'), 2);
+  assert.equal((await reenviarCanais(app(), tais.cobrancaId, 'cobranca', ['email'], agora)).ok, false);
+  assert.equal((await reenviarCanais(app(), tais.cobrancaId, 'inadimplencia', ['whatsapp'], agora)).ok, false);
+  assert.equal(await enviosDe(tais.cobrancaId, 'inadimplencia'), 0);
+
+  app().env.twoFactorEnabled = false;
+  const servidor = await ouvir();
+  try {
+    const sessao = new SessaoHttp(servidor.base);
+    await sessao.pedir('POST', '/login', { usuario: 'dono', senha: 'segredo-teste' });
+    const suspensa = await sessao.pedir('GET', `/cobrancas/${tais.cobrancaId}`);
+    assert.match(suspensa.texto, /Pix sem dono deste valor/);
+    assert.equal(suspensa.texto.includes('Enviar inadimplência'), false);
+    assert.equal(suspensa.texto.includes('Reenviar'), false);
+
+    assert.equal((await ligarPixSemDono(app(), 'mp-rita', rita.cobrancaId, agora)).ok, true);
+    assert.equal((await cobrancasDe(ritaId))[0]?.status, 'paga');
+    assert.equal(await enviosDe(rita.cobrancaId, 'confirmacao') > 0, true);
+    await executarJobDiario(app(), agora);
+    assert.equal(await enviosDe(sara.cobrancaId, 'inadimplencia'), 0);
+    assert.equal(await enviosDe(tais.cobrancaId, 'inadimplencia'), 0);
+
+    assert.equal((await ligarPixSemDono(app(), 'mp-sara', sara.cobrancaId, agora)).ok, true);
+    assert.equal((await listarPixSemDono(app())).length, 0);
+    await executarJobDiario(app(), agora);
+    assert.equal(await enviosDe(tais.cobrancaId, 'inadimplencia'), 2);
+    assert.equal(await enviosDe(tais.cobrancaId, 'cobranca') > cobrancasRita, true);
+    assert.equal(await enviosDe(rita.cobrancaId, 'inadimplencia'), 0);
+    assert.equal(await enviosDe(sara.cobrancaId, 'inadimplencia'), 0);
+    const liberada = await sessao.pedir('GET', `/cobrancas/${tais.cobrancaId}`);
+    assert.match(liberada.texto, /Enviar inadimplência/);
+    assert.match(liberada.texto, /Reenviar/);
+  } finally {
+    await servidor.fechar();
+  }
 });
 
 test('provedor nativo sem chave falha a emissão com motivo claro', async () => {

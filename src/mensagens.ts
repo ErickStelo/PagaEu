@@ -267,6 +267,12 @@ export async function reenviarCanais(
   return comTravaPessoa(app.pool, pessoaId, async (cliente) => {
     const ctx = await carregar(cliente, cobrancaId);
     if (!ctx) return { ok: false, aviso: 'Cobrança não encontrada.' };
+    if (tipo === 'cobranca' || tipo === 'inadimplencia') {
+      const { cobrancaSuspensaPorPixSemDono } = await import('./conciliacaoPix.ts');
+      if (await cobrancaSuspensaPorPixSemDono(cliente, cobrancaId)) {
+        return { ok: false, aviso: 'Avisos suspensos enquanto houver Pix sem dono deste valor.' };
+      }
+    }
     let enviados = 0;
     const falhas: string[] = [];
     for (const canal of unicos) {

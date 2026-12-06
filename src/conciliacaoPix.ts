@@ -1,7 +1,7 @@
 import type { App } from './app.ts';
 import { baixarPixNativoConciliado } from './cobrancas.ts';
 import { carregarTokenMp, janelaConciliacaoPix, marcarConciliacaoPix } from './configuracao.ts';
-import { consultar, transacao, type PoolCliente } from './db.ts';
+import { consultar, transacao, type Consultavel, type PoolCliente } from './db.ts';
 import { formatarCompetencia, partesNoFuso } from './domain/calendar.ts';
 import {
   casarPixNativos,
@@ -283,6 +283,27 @@ export async function listarPixSemDono(app: App): Promise<PixSemDonoPainel[]> {
     });
   }
   return [...mapa.values()].filter((item) => item.cobrancas.length > 0);
+}
+
+export async function cobrancaSuspensaPorPixSemDono(cliente: Consultavel, cobrancaId: string): Promise<boolean> {
+  const totais = await consultar<{ total: number }>(
+    cliente,
+    `SELECT COALESCE((SELECT SUM(valor_centavos) FROM linha_cobranca WHERE cobranca_id = $1), 0)::int AS total`,
+    [cobrancaId],
+  );
+  const valor = totais[0]?.total ?? 0;
+  if (valor <= 0) return false;
+  const fila = await consultar<{ presente: boolean }>(
+    cliente,
+    'SELECT EXISTS (SELECT 1 FROM pix_sem_dono WHERE valor_centavos = $1) AS presente',
+    [valor],
+  );
+  return Boolean(fila[0]?.presente);
+}
+
+export async function valoresComPixSemDono(cliente: Consultavel): Promise<ReadonlySet<number>> {
+  const linhas = await consultar<{ valor_centavos: number }>(cliente, 'SELECT DISTINCT valor_centavos FROM pix_sem_dono');
+  return new Set(linhas.map((linha) => linha.valor_centavos));
 }
 
 export async function ligarPixSemDono(
