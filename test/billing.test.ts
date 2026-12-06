@@ -21,7 +21,7 @@ import { civilParaUtc } from '../src/domain/calendar.ts';
 import { CORPO_COBRANCA } from '../src/domain/template.ts';
 import { executarAgendado, executarConciliacaoAutomatica, executarJobDiario } from '../src/job.ts';
 import { criarPessoa, definirAtiva, obterPessoa, salvarItem, atualizarPessoa } from '../src/pessoas.ts';
-import { conciliarPixNativos } from '../src/conciliacaoPix.ts';
+import { conciliarPixNativos, ligarPixSemDono, listarPixSemDono } from '../src/conciliacaoPix.ts';
 import { csrf, encerrar, evolution, fixar, limpar, mp, ouvir, poolFora, preparar, SessaoHttp, totalCentavos, agora, app, correio, usarPixNativo } from './suporte.ts';
 
 type CobrancaLinha = {
@@ -41,6 +41,29 @@ function sp(ano: number, mes: number, dia: number, hora = 9, minuto = 0): Date {
 function exigir(resultado: ResultadoGeracao): { cobrancaId: string; pixOk: boolean } {
   if (!resultado.ok) throw new Error(resultado.aviso);
   return resultado;
+}
+
+async function receberNoExtrato(
+  cobrancaId: string,
+  quando: Date,
+  opcoes: { valorCentavos?: number; id?: string; txid?: string | null } = {},
+): Promise<string> {
+  const linha = (
+    await app().pool.query<{ txid: string | null; valor_centavos: number }>(
+      `SELECT txid, valor_centavos FROM pix
+       WHERE cobranca_id = $1 AND status_local IN ('pendente', 'falha_cancelamento')
+       ORDER BY criado_em DESC LIMIT 1`,
+      [cobrancaId],
+    )
+  ).rows[0];
+  const id = opcoes.id ?? `mp-extrato-${randomUUID()}`;
+  mp.entradasPix.push({
+    id,
+    valorCentavos: opcoes.valorCentavos ?? Number(linha?.valor_centavos ?? 0),
+    txid: opcoes.txid !== undefined ? opcoes.txid : (linha?.txid ?? null),
+    dateApproved: quando,
+  });
+  return id;
 }
 
 async function cobrancasDe(pessoaId: string): Promise<CobrancaLinha[]> {
@@ -195,8 +218,7 @@ test('dashboard separa em aberto, atrasada e recebida sem contar duas vezes', as
   assert.equal(depois.atrasadas[0]?.cobrancaId, gerada.cobrancaId);
   const painel = await montarPainel(app(), sp(2026, 4, 25));
   assert.equal(painel[0]?.situacao, 'atrasada');
-  const pix = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [gerada.cobrancaId])).rows[0]!;
-  mp.aprovar(pix.mp_payment_id, agora);
+  await receberNoExtrato(gerada.cobrancaId, agora);
   await verificarPixAtivos(app(), agora);
   const pago = await montarDashboard(app(), marco, agora);
   assert.equal(pago.totais.paga.quantidade, 1);
@@ -224,6 +246,84 @@ test('consultar cobranças abertas concilia PIX nativo pelo painel', async () =>
   assert.equal(resultado.conciliacao.conciliadas, 1);
   assert.equal(resultado.pagas, 1);
   assert.equal((await cobrancasDe(pessoaId))[0]?.status, 'paga');
+});
+
+test('dois Pix do mesmo valor ficam sem dono até o clique na cobrança', async () => {
+  await usarPixNativo('erick@example.com');
+  fixar(sp(2026, 12, 6, 14));
+  async function pessoaDe(nome: string, email: string, whatsapp: string): Promise<string> {
+    const pessoa = await criarPessoa(app(), { nome, email, whatsapp, diaCobranca: 5 });
+    if (!pessoa.ok) throw new Error(pessoa.aviso);
+    const item = await salvarItem(app(), pessoa.id, null, {
+      descricao: 'Mensalidade',
+      valorCentavos: 900,
+      inicioAno: 2026,
+      inicioMes: 12,
+      fimAno: 2026,
+      fimMes: 12,
+    });
+    if (!item.ok) throw new Error(item.aviso);
+    return pessoa.id;
+  }
+  const gustavoId = await pessoaDe('Gustavo', 'gustavo@example.com', '11970001111');
+  const gabrielId = await pessoaDe('Gabriel', 'gabriel@example.com', '11970002222');
+  const gustavo = exigir(await gerarCobranca(app(), gustavoId, 2026, 12, 'manual', agora));
+  const gabriel = exigir(await gerarCobranca(app(), gabrielId, 2026, 12, 'manual', agora));
+  mp.entradasPix = [
+    { id: 'mp-gustavo', valorCentavos: 900, txid: null, dateApproved: sp(2026, 12, 5, 14) },
+    { id: 'mp-gabriel', valorCentavos: 900, txid: 'E10573521202612061222S13F908E900', dateApproved: sp(2026, 12, 6, 9) },
+  ];
+  const consulta = await conciliarPixNativos(app(), agora);
+  assert.equal(consulta.conciliadas, 0);
+  assert.equal(consulta.semDono, 2);
+  assert.equal((await cobrancasDe(gustavoId))[0]?.status, 'aberta');
+  assert.equal((await cobrancasDe(gabrielId))[0]?.status, 'aberta');
+  const marceloId = await pessoaDe('Marcelo', 'marcelo@example.com', '11970003333');
+  await app().pool.query('UPDATE item SET valor_centavos = 3400 WHERE pessoa_id = $1', [marceloId]);
+  const marcelo = exigir(await gerarCobranca(app(), marceloId, 2026, 12, 'manual', agora));
+  const valorErrado = await ligarPixSemDono(app(), 'mp-gustavo', marcelo.cobrancaId, agora);
+  assert.equal(valorErrado.ok, false);
+  assert.equal((await cobrancasDe(gustavoId))[0]?.status, 'aberta');
+
+  app().env.twoFactorEnabled = false;
+  const servidor = await ouvir();
+  try {
+    const sessao = new SessaoHttp(servidor.base);
+    await sessao.pedir('POST', '/login', { usuario: 'dono', senha: 'segredo-teste' });
+    const painel = await sessao.pedir('GET', '/');
+    assert.equal(painel.status, 200);
+    assert.match(painel.texto, /Pix sem dono/);
+    assert.match(painel.texto, /Ligar a Gustavo/);
+    assert.match(painel.texto, /Ligar a Gabriel/);
+    const ligado = await sessao.pedir(
+      'POST',
+      '/pix-sem-dono/ligar',
+      { csrf: csrf(painel.texto), mp_payment_id: 'mp-gustavo', cobranca_id: gustavo.cobrancaId },
+      { 'X-PagaEu': '1' },
+    );
+    assert.equal(ligado.status, 200);
+    const corpo = JSON.parse(ligado.texto) as { ok: boolean; aviso: string; html: string };
+    assert.equal(corpo.ok, true);
+    assert.match(corpo.aviso, /Gustavo/);
+    assert.match(corpo.html, /Ligar a Gabriel/);
+    assert.equal(corpo.html.includes('Ligar a Gustavo'), false);
+  } finally {
+    await servidor.fechar();
+  }
+
+  assert.equal((await cobrancasDe(gustavoId))[0]?.status, 'paga');
+  assert.equal((await cobrancasDe(gabrielId))[0]?.status, 'aberta');
+  const evento = await app().pool.query<{ mp_payment_id: string }>(
+    `SELECT mp_payment_id FROM evento_pagamento WHERE cobranca_id = $1 AND efeito = 'baixa'`,
+    [gustavo.cobrancaId],
+  );
+  assert.equal(evento.rows[0]?.mp_payment_id, 'mp-gustavo');
+  const segundo = await ligarPixSemDono(app(), 'mp-gabriel', gabriel.cobrancaId, agora);
+  assert.equal(segundo.ok, true);
+  assert.equal((await cobrancasDe(gabrielId))[0]?.status, 'paga');
+  assert.equal((await listarPixSemDono(app())).length, 0);
+  const outroValor = await ligarPixSemDono(app(), 'mp-gabriel', gustavo.cobrancaId, agora);
+  assert.equal(outroValor.ok, false);
 });
 
 test('provedor nativo sem chave falha a emissão com motivo claro', async () => {
@@ -296,11 +396,8 @@ test('pagamento da vigente quita a cadeia uma vez', async () => {
   const lista = await gerarMeses(pessoaId);
   const maio = lista.find((item) => item.competencia_mes === 5);
   assert.ok(maio);
-  const pix = await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [maio.id]);
-  const mpId = pix.rows[0]?.mp_payment_id;
-  assert.ok(mpId);
   const quando = sp(2026, 6, 2, 11, 20);
-  mp.aprovar(mpId, quando);
+  await receberNoExtrato(maio.id, quando);
   await verificarPixAtivos(app(), quando);
   const quitadas = await cobrancasDe(pessoaId);
   assert.equal(quitadas.length, 3);
@@ -480,16 +577,16 @@ test('PIX antigo pago não altera a cobrança posterior e a regeração não cop
     [fevereiro.id],
   );
   assert.equal(pixFevereiro.rows[0]?.vence_em.toISOString(), sp(2026, 3, 12).toISOString());
-  mp.modoCancelamento = 'falha';
   fixar(sp(2026, 3, 10));
   await executarJobDiario(app(), agora);
   const marco = (await cobrancasDe(pessoa.id)).find((cobranca) => cobranca.competencia_mes === 3);
   assert.ok(marco);
   assert.equal(await totalCentavos(marco.id), 100_000);
   const statusAntigo = await app().pool.query<{ status_local: string }>('SELECT status_local FROM pix WHERE cobranca_id = $1', [fevereiro.id]);
-  assert.equal(statusAntigo.rows[0]?.status_local, 'falha_cancelamento');
+  assert.equal(statusAntigo.rows[0]?.status_local, 'cancelado');
+  await app().pool.query(`UPDATE pix SET status_local = 'falha_cancelamento' WHERE cobranca_id = $1`, [fevereiro.id]);
   const quando = sp(2026, 3, 11, 10);
-  mp.aprovar(pixFevereiro.rows[0]!.mp_payment_id, quando, 50_000);
+  await receberNoExtrato(fevereiro.id, quando, { valorCentavos: 50_000 });
   await verificarPixAtivos(app(), quando);
   const depois = await cobrancasDe(pessoa.id);
   assert.equal(depois.find((cobranca) => cobranca.competencia_mes === 2)?.status, 'paga');
@@ -510,17 +607,30 @@ test('webhook, novo PIX, inadimplência, divergência e excedente', async () => 
   await executarJobDiario(app(), agora);
   const marco = (await cobrancasDe(pessoaId))[0];
   assert.ok(marco);
-  const pix = await app().pool.query<{ mp_payment_id: string; idempotency_key: string; valor_centavos: number }>(
-    'SELECT mp_payment_id, idempotency_key, valor_centavos FROM pix WHERE cobranca_id = $1',
+  const pix = await app().pool.query<{ txid: string; valor_centavos: number }>(
+    'SELECT txid, valor_centavos FROM pix WHERE cobranca_id = $1',
     [marco.id],
   );
-  const mpId = pix.rows[0]!.mp_payment_id;
-  const invalido = await receberWebhook(app(), { assinatura: 'ts=1,v1=00', requestId: 'req' }, new URL(`https://painel.example/webhooks/mercadopago?data.id=${mpId}`), '{}');
+  const invalido = await receberWebhook(
+    app(),
+    { assinatura: 'ts=1,v1=00', requestId: 'req' },
+    new URL('https://painel.example/webhooks/mercadopago?data.id=pagamento-inexistente'),
+    '{}',
+  );
   assert.equal(invalido, 401);
   assert.equal((await cobrancasDe(pessoaId))[0]?.status, 'aberta');
   const quando = sp(2026, 4, 2, 11);
   fixar(quando);
-  mp.aprovar(mpId, quando);
+  const mpId = await receberNoExtrato(marco.id, quando, { id: 'mp-webhook', valorCentavos: pix.rows[0]!.valor_centavos, txid: pix.rows[0]!.txid });
+  await conciliarPixNativos(app(), quando);
+  assert.equal((await cobrancasDe(pessoaId))[0]?.paga_em?.toISOString(), quando.toISOString());
+  mp.pagamentos.set(mpId, {
+    id: mpId,
+    status: 'approved',
+    statusDetail: 'accredited',
+    valorCentavos: pix.rows[0]!.valor_centavos,
+    dateApproved: quando,
+  });
   const tsWebhook = String(Math.floor(quando.getTime() / 1000));
   const manifesto = `id:${mpId};request-id:req-1;ts:${tsWebhook};`;
   const v1 = createHmac('sha256', 'whsec-teste').update(manifesto).digest('hex');
@@ -551,8 +661,7 @@ test('webhook, novo PIX, inadimplência, divergência e excedente', async () => 
     [aberta.id],
   );
   assert.equal((await gerarNovoPix(app(), aberta.id, agora)).ok, false);
-  mp.expirar(ativo.rows[0]!.mp_payment_id);
-  await verificarPixAtivos(app(), sp(2026, 4, 11));
+  assert.equal((await invalidarPix(app(), aberta.id, agora)).ok, true);
   assert.equal((await gerarNovoPix(app(), aberta.id, sp(2026, 4, 11))).ok, true);
   const pixes = await app().pool.query<{ idempotency_key: string; valor_centavos: number; status_local: string }>(
     'SELECT idempotency_key, valor_centavos, status_local FROM pix WHERE cobranca_id = $1 ORDER BY criado_em',
@@ -570,10 +679,10 @@ test('webhook, novo PIX, inadimplência, divergência e excedente', async () => 
   const cobrancaAviso = (await cobrancasDe(avisos))[0]!;
   correio.enviados.length = 0;
   evolution.enviados.length = 0;
-  fixar(sp(2026, 4, 14));
+  fixar(sp(2026, 4, 4));
   await executarJobDiario(app(), agora);
   assert.equal(correio.enviados.length + evolution.enviados.length, 0);
-  fixar(sp(2026, 4, 15));
+  fixar(sp(2026, 4, 5));
   await executarJobDiario(app(), agora);
   await executarJobDiario(app(), agora);
   const inadimplencia = await app().pool.query(`SELECT COUNT(*)::int AS n FROM envio WHERE cobranca_id = $1 AND tipo = 'inadimplencia'`, [cobrancaAviso.id]);
@@ -583,49 +692,80 @@ test('webhook, novo PIX, inadimplência, divergência e excedente', async () => 
   const divergente = await criarAna();
   fixar(sp(2026, 3, 31));
   const gerada = exigir(await gerarCobranca(app(), divergente, 2026, 3, 'manual', agora));
-  const pagamento = await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [gerada.cobrancaId]);
-  mp.aprovar(pagamento.rows[0]!.mp_payment_id, agora, 1);
-  await verificarPixAtivos(app(), agora);
+  const pagamento = await app().pool.query<{ txid: string }>('SELECT txid FROM pix WHERE cobranca_id = $1', [gerada.cobrancaId]);
+  await receberNoExtrato(gerada.cobrancaId, agora, { id: 'mp-divergente', valorCentavos: 1, txid: pagamento.rows[0]?.txid ?? null });
+  await conciliarPixNativos(app(), agora);
   assert.equal((await cobrancasDe(divergente))[0]?.status, 'aberta');
-  const efeito = await app().pool.query<{ efeito: string }>(`SELECT efeito FROM evento_pagamento`);
-  assert.equal(efeito.rows[0]?.efeito, 'divergencia_valor');
+  const efeito = await app().pool.query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM evento_pagamento`);
+  assert.equal(efeito.rows[0]?.n, 0);
 
 });
 
 test('emissão reaproveita a chave e o cancelamento respeita o status remoto', async () => {
   const pessoaId = await criarAna();
   fixar(sp(2026, 3, 31));
-  mp.lancarNaCriacao = true;
+  await usarPixNativo(null);
   const falha = exigir(await gerarCobranca(app(), pessoaId, 2026, 3, 'manual', agora));
   assert.equal(falha.pixOk, false);
   const antes = await app().pool.query<{ status_local: string; idempotency_key: string }>('SELECT status_local, idempotency_key FROM pix WHERE cobranca_id = $1', [falha.cobrancaId]);
   assert.equal(antes.rows[0]?.status_local, 'falha_emissao');
-  mp.lancarNaCriacao = false;
+  await usarPixNativo('erick@example.com');
   assert.equal((await tentarEmissao(app(), falha.cobrancaId, agora)).ok, true);
   const depois = await app().pool.query<{ status_local: string; idempotency_key: string }>('SELECT status_local, idempotency_key FROM pix WHERE cobranca_id = $1', [falha.cobrancaId]);
   assert.equal(depois.rows.length, 1);
   assert.equal(depois.rows[0]?.idempotency_key, antes.rows[0]?.idempotency_key);
   assert.equal(depois.rows[0]?.status_local, 'pendente');
+  mp.cancelamentos = [];
+  assert.equal((await invalidarPix(app(), falha.cobrancaId, agora)).ok, true);
+  assert.deepEqual(mp.cancelamentos, []);
+  assert.equal((await cobrancasDe(pessoaId))[0]?.status, 'aberta');
 
-  const mpId = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [falha.cobrancaId])).rows[0]!.mp_payment_id;
-  mp.aprovar(mpId, agora);
+  await limpar();
+  const paga = await criarAna();
+  const cobrancaPaga = exigir(await gerarCobranca(app(), paga, 2026, 3, 'manual', agora));
+  const idPago = 'mp-legado-pago';
+  mp.pagamentos.set(idPago, {
+    id: idPago,
+    status: 'pending',
+    statusDetail: 'pending_waiting_transfer',
+    valorCentavos: 115_000,
+    dateApproved: null,
+  });
+  await app().pool.query(`UPDATE pix SET provedor = 'mercadopago', mp_payment_id = $2 WHERE cobranca_id = $1`, [cobrancaPaga.cobrancaId, idPago]);
+  mp.aprovar(idPago, agora);
   const cancelamentosAntes = mp.cancelamentos.length;
-  const invalidado = await invalidarPix(app(), falha.cobrancaId, agora);
-  assert.equal(invalidado.ok, true);
+  assert.equal((await invalidarPix(app(), cobrancaPaga.cobrancaId, agora)).ok, true);
   assert.equal(mp.cancelamentos.length, cancelamentosAntes);
-  assert.equal((await cobrancasDe(pessoaId))[0]?.status, 'paga');
+  assert.equal((await cobrancasDe(paga))[0]?.status, 'paga');
 
   await limpar();
   const outra = await criarAna();
   const aberta = exigir(await gerarCobranca(app(), outra, 2026, 3, 'manual', agora));
-  const idPendente = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [aberta.cobrancaId])).rows[0]!.mp_payment_id;
+  const idPendente = 'mp-legado-pendente';
+  mp.pagamentos.set(idPendente, {
+    id: idPendente,
+    status: 'pending',
+    statusDetail: 'pending_waiting_transfer',
+    valorCentavos: 115_000,
+    dateApproved: null,
+  });
+  await app().pool.query(`UPDATE pix SET provedor = 'mercadopago', mp_payment_id = $2 WHERE cobranca_id = $1`, [aberta.cobrancaId, idPendente]);
+  mp.cancelamentos = [];
   assert.equal((await invalidarPix(app(), aberta.cobrancaId, agora)).ok, true);
   assert.equal(mp.cancelamentos.includes(idPendente), true);
 
   await limpar();
   const expirada = await criarAna();
   const cobranca = exigir(await gerarCobranca(app(), expirada, 2026, 3, 'manual', agora));
-  const idExpirado = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [cobranca.cobrancaId])).rows[0]!.mp_payment_id;
+  const idExpirado = 'mp-legado-expirado';
+  mp.pagamentos.set(idExpirado, {
+    id: idExpirado,
+    status: 'pending',
+    statusDetail: 'pending_waiting_transfer',
+    valorCentavos: 115_000,
+    dateApproved: null,
+  });
+  await app().pool.query(`UPDATE pix SET provedor = 'mercadopago', mp_payment_id = $2 WHERE cobranca_id = $1`, [cobranca.cobrancaId, idExpirado]);
   mp.expirar(idExpirado);
   mp.cancelamentos = [];
   assert.equal((await invalidarPix(app(), cobranca.cobrancaId, agora)).ok, true);
@@ -637,7 +777,15 @@ test('emissão reaproveita a chave e o cancelamento respeita o status remoto', a
   await limpar();
   const bloqueado = await criarAna();
   const alvo = exigir(await gerarCobranca(app(), bloqueado, 2026, 3, 'manual', agora));
-  const idRemoto = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [alvo.cobrancaId])).rows[0]!.mp_payment_id;
+  const idRemoto = 'mp-legado-rejeitado';
+  mp.pagamentos.set(idRemoto, {
+    id: idRemoto,
+    status: 'pending',
+    statusDetail: 'pending_waiting_transfer',
+    valorCentavos: 115_000,
+    dateApproved: null,
+  });
+  await app().pool.query(`UPDATE pix SET provedor = 'mercadopago', mp_payment_id = $2 WHERE cobranca_id = $1`, [alvo.cobrancaId, idRemoto]);
   mp.definirStatus(idRemoto, 'rejected');
   mp.cancelamentos = [];
   assert.equal((await invalidarPix(app(), alvo.cobrancaId, agora)).ok, false);
@@ -690,10 +838,11 @@ test('lote do mês, pessoa inativa e CPF opcional', async () => {
   await salvarItem(app(), semDocumento.id, null, { descricao: 'Avulso', valorCentavos: 2_000, inicioAno: 2026, inicioMes: 6, fimAno: 2026, fimMes: 6 });
   await salvarItem(app(), comDocumento.id, null, { descricao: 'Avulso', valorCentavos: 2_000, inicioAno: 2026, inicioMes: 6, fimAno: 2026, fimMes: 6 });
   mp.criacoes = [];
-  await gerarCobranca(app(), semDocumento.id, 2026, 6, 'manual', agora);
-  await gerarCobranca(app(), comDocumento.id, 2026, 6, 'manual', agora);
-  assert.equal(mp.criacoes.find((entrada) => entrada.payerEmail === 'semcpf@example.com')?.payerCpf, null);
-  assert.equal(mp.criacoes.find((entrada) => entrada.payerEmail === 'comcpf@example.com')?.payerCpf, '52998224725');
+  const semCobranca = exigir(await gerarCobranca(app(), semDocumento.id, 2026, 6, 'manual', agora));
+  const comCobrancaCpf = exigir(await gerarCobranca(app(), comDocumento.id, 2026, 6, 'manual', agora));
+  assert.equal(semCobranca.pixOk, true);
+  assert.equal(comCobrancaCpf.pixOk, true);
+  assert.equal(mp.criacoes.length, 0);
 });
 
 test('troca de dia, canal com falha e padrão da pessoa nova', async () => {
@@ -839,8 +988,7 @@ test('banco fora no job não envia mensagem e o minuto falho pode repetir', asyn
 test('segunda linha de PIX aprovada depois da baixa manual fica excedente', async () => {
   const pessoaId = await criarAna();
   const gerada = exigir(await gerarCobranca(app(), pessoaId, 2026, 3, 'manual', agora));
-  const primeiro = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [gerada.cobrancaId])).rows[0]!.mp_payment_id;
-  mp.aprovar(primeiro, agora);
+  await receberNoExtrato(gerada.cobrancaId, agora, { id: 'mp-primeira' });
   await verificarPixAtivos(app(), agora);
   const id = randomUUID();
   mp.pagamentos.set('excesso-2', {
@@ -865,13 +1013,20 @@ test('segunda linha de PIX aprovada depois da baixa manual fica excedente', asyn
   const manualId = await criarAna();
   fixar(sp(2026, 3, 31));
   const manualCobranca = exigir(await gerarCobranca(app(), manualId, 2026, 3, 'manual', agora));
-  const pixManual = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [manualCobranca.cobrancaId])).rows[0]!.mp_payment_id;
   const quandoManual = sp(2026, 4, 1, 9);
   assert.equal((await baixaManual(app(), manualCobranca.cobrancaId, 'manter', quandoManual)).ok, true);
-  mp.aprovar(pixManual, sp(2026, 4, 2, 9));
+  const idManual = 'mp-manual-1';
+  mp.pagamentos.set(idManual, {
+    id: idManual,
+    status: 'approved',
+    statusDetail: 'accredited',
+    valorCentavos: 115_000,
+    dateApproved: sp(2026, 4, 2, 9),
+  });
+  await app().pool.query(`UPDATE pix SET provedor = 'mercadopago', mp_payment_id = $2 WHERE cobranca_id = $1`, [manualCobranca.cobrancaId, idManual]);
   await verificarPixAtivos(app(), sp(2026, 4, 2, 9));
   assert.equal((await cobrancasDe(manualId))[0]?.paga_em?.toISOString(), quandoManual.toISOString());
-  const efeitoManual = await app().pool.query<{ efeito: string }>('SELECT efeito FROM evento_pagamento WHERE mp_payment_id = $1', [pixManual]);
+  const efeitoManual = await app().pool.query<{ efeito: string }>('SELECT efeito FROM evento_pagamento WHERE mp_payment_id = $1', [idManual]);
   assert.equal(efeitoManual.rows[0]?.efeito, 'excedente');
 });
 
@@ -879,12 +1034,12 @@ test('consulta das abertas quita o PIX pago e envia a confirmação', async () =
   const pessoaId = await criarAna();
   fixar(sp(2026, 3, 31));
   const gerada = exigir(await gerarCobranca(app(), pessoaId, 2026, 3, 'manual', agora));
-  const pix = (await app().pool.query<{ mp_payment_id: string }>('SELECT mp_payment_id FROM pix WHERE cobranca_id = $1', [gerada.cobrancaId])).rows[0]!;
   const quando = sp(2026, 4, 2, 11);
-  mp.aprovar(pix.mp_payment_id, quando);
+  await receberNoExtrato(gerada.cobrancaId, quando);
   correio.enviados.length = 0;
   const resultado = await consultarCobrancasAbertas(app(), quando);
-  assert.equal(resultado.consultadas, 1);
+  assert.equal(resultado.conciliacao.conciliadas, 1);
+  assert.equal(resultado.consultadas, 0);
   assert.equal(resultado.pagas, 1);
   assert.equal(resultado.confirmacoes, 1);
   assert.equal((await cobrancasDe(pessoaId))[0]?.status, 'paga');

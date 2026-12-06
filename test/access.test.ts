@@ -159,6 +159,9 @@ test('template, segredo e telas do painel', async () => {
       dias_aviso_inadimplencia: '5',
       canal_email: '1',
       canal_whatsapp: '1',
+      cobranca_notificacoes_qtd: '3',
+      cobranca_notificacoes_intervalo_dias: '2',
+      cobranca_notificacoes_apos_vencimento_dias: '2',
     });
     assert.equal(pessoa.status, 303);
     const id = pessoa.location?.split('/').at(-1) ?? '';
@@ -288,7 +291,7 @@ test('configuração do PIX fica no painel sem exigir senha atual', async () => 
     const sessao = new SessaoHttp(servidor.base);
     await sessao.pedir('POST', '/login', { usuario: 'dono', senha: 'segredo-teste' });
     const tela = await sessao.pedir('GET', '/configuracao');
-    assert.match(tela.texto, /<h2>PIX<\/h2>/);
+    assert.match(tela.texto, /<h2>PIX \(emissão local\)<\/h2>/);
     assert.match(tela.texto, /value="Erick Vinicius Stelo"/);
     assert.match(tela.texto, /value="Passo Fundo"/);
     const base = {

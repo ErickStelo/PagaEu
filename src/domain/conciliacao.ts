@@ -27,6 +27,7 @@ export function casarPixNativos(
   pendentes: PixPendenteConciliacao[],
   entradas: EntradaPixRecebida[],
   competenciaDoPagamento: (data: Date) => { ano: number; mes: number },
+  idsSemValorAutomatico: ReadonlySet<string> = new Set(),
 ): ParConciliado[] {
   const pares: ParConciliado[] = [];
   const usadosPix = new Set<string>();
@@ -50,7 +51,7 @@ export function casarPixNativos(
   }
 
   for (const entrada of entradas) {
-    if (usadosEntrada.has(entrada.mpPaymentId)) continue;
+    if (usadosEntrada.has(entrada.mpPaymentId) || idsSemValorAutomatico.has(entrada.mpPaymentId)) continue;
     const { ano, mes } = competenciaDoPagamento(entrada.aprovadoEm);
     const candidatos = pendentes.filter(
       (pendente) =>
@@ -67,4 +68,34 @@ export function casarPixNativos(
   }
 
   return pares;
+}
+
+function porValor<T>(itens: T[], valorDe: (item: T) => number): Map<number, T[]> {
+  const grupos = new Map<number, T[]>();
+  for (const item of itens) {
+    const valor = valorDe(item);
+    const grupo = grupos.get(valor);
+    if (grupo) grupo.push(item);
+    else grupos.set(valor, [item]);
+  }
+  return grupos;
+}
+
+/** Pagamentos que o dono precisa ligar. Entram na fila com 2+ Pix e 2+ cobranças do mesmo valor. Quem já está na fila permanece enquanto ainda houver cobrança aberta daquele valor. */
+export function filaPixSemDono(
+  pendentes: PixPendenteConciliacao[],
+  entradas: EntradaPixRecebida[],
+  idsJaNaFila: ReadonlySet<string>,
+): EntradaPixRecebida[] {
+  const pagamentos = porValor(entradas, (entrada) => entrada.valorCentavos);
+  const cobrancas = porValor(pendentes, (pendente) => pendente.valorCentavos);
+  const fila: EntradaPixRecebida[] = [];
+  for (const entrada of entradas) {
+    const quantidadePagamentos = pagamentos.get(entrada.valorCentavos)?.length ?? 0;
+    const quantidadeCobrancas = cobrancas.get(entrada.valorCentavos)?.length ?? 0;
+    const entraAgora = quantidadePagamentos >= 2 && quantidadeCobrancas >= 2;
+    const permanece = idsJaNaFila.has(entrada.mpPaymentId) && quantidadeCobrancas >= 1;
+    if (entraAgora || permanece) fila.push(entrada);
+  }
+  return fila;
 }

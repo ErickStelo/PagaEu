@@ -18,6 +18,7 @@ import {
   type Sessao,
 } from './acesso.ts';
 import { detalharCobranca, listarAvulsas, listarHistorico, listarLinhasDasCobrancas, montarPainel } from './consultas.ts';
+import { listarPixSemDono, ligarPixSemDono } from './conciliacaoPix.ts';
 import { montarDashboard } from './dashboard.ts';
 import { normalizarPeriodo, type Competencia, type Periodo } from './domain/painel.ts';
 import {
@@ -341,9 +342,16 @@ function contar(quantidade: number, um: string, varios: string): string {
 function textoConsulta(resultado: ResultadoConsultaAbertas): string {
   const linhas: string[] = [];
   const { conciliacao: c } = resultado;
-  if (c.pendentes > 0 || c.conciliadas > 0 || c.entradasMp > 0) {
+  if (c.pendentes > 0 || c.conciliadas > 0 || c.entradasMp > 0 || c.semDono > 0) {
     linhas.push(
       `PIX nativo: ${c.conciliadas} quitada(s) de ${c.pendentes} pendente(s); ${c.entradasMp} entrada(s) nova(s) no extrato Mercado Pago.`,
+    );
+  }
+  if (c.semDono > 0) {
+    linhas.push(
+      c.semDono === 1
+        ? '1 PIX sem dono. Ligue-o à cobrança no dashboard.'
+        : `${c.semDono} PIX sem dono. Ligue cada um à cobrança no dashboard.`,
     );
   }
   if (resultado.consultadas > 0) {
@@ -529,6 +537,21 @@ rota('GET', '/quem-deve', async (ctx) => {
   if (!ctx.sessao) return redirecionar(ctx, '/login');
   const flash = await pegarFlash(ctx.app, ctx.sessao.id);
   html(ctx, 200, 'Quem deve', paginaQuemDeve(await montarPainel(ctx.app), ctx.sessao.csrf), flash);
+});
+
+rota('POST', '/pix-sem-dono/ligar', async (ctx) => {
+  if (!ctx.sessao || !csrfConfere(ctx)) return html(ctx, 403, 'Acesso', '<h1>Ação recusada</h1>', null);
+  const resultado = await ligarPixSemDono(ctx.app, ctx.form.get('mp_payment_id') ?? '', ctx.form.get('cobranca_id') ?? '');
+  if (pedidoAjax(ctx)) {
+    json(ctx, resultado.ok ? 200 : 422, {
+      ok: resultado.ok,
+      aviso: resultado.aviso,
+      html: await corpoDashboard(ctx, {}),
+      titulo: 'Dashboard',
+    });
+    return;
+  }
+  await flashERedireciona(ctx, '/', { tipo: resultado.ok ? 'ok' : 'erro', texto: resultado.aviso });
 });
 
 rota('POST', '/cobrancas/consultar', async (ctx) => {
@@ -986,6 +1009,7 @@ async function corpoDashboard(
     geracao: opcoes.geracao ?? null,
     padraoGeracao: atual,
     modalConsulta: opcoes.modalConsulta ?? null,
+    semDono: await listarPixSemDono(ctx.app),
   });
 }
 

@@ -1,6 +1,7 @@
 import type { Flash } from './acesso.ts';
 import type { ResultadoConsultaAbertas } from './cobrancas.ts';
 import type { CartaoPessoa, Detalhe, LinhaAvulsa, LinhaHistorico, LinhaResumoCobranca, SituacaoPessoa } from './consultas.ts';
+import type { PixSemDonoPainel } from './conciliacaoPix.ts';
 import type { Dashboard, MesGrafico } from './dashboard.ts';
 import { formatarCompetencia, formatarDataHora } from './domain/calendar.ts';
 import { competenciaParaCampo, type SituacaoCobranca } from './domain/painel.ts';
@@ -229,6 +230,10 @@ export function layout(opcoes: {
     .filtros-lista input[type="search"] { min-width:240px; }
     .graficos { display:grid; grid-template-columns:minmax(0, 2fr) minmax(280px, 1fr); gap:16px; margin-bottom:16px; }
     .acoes-dashboard { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:16px; margin-bottom:16px; }
+    .pix-sem-dono { display:flex; justify-content:space-between; gap:12px; align-items:center; flex-wrap:wrap; padding:12px 0; border-top:1px solid var(--line); }
+    .pix-sem-dono:first-of-type { border-top:0; padding-top:0; }
+    .pix-sem-dono-acoes { display:flex; flex-wrap:wrap; gap:8px; }
+    .pix-sem-dono-acoes form { margin:0; }
     .graficos .bloco, .acoes-dashboard .bloco { margin-bottom:0; }
     .acoes-dashboard .bloco { display:flex; flex-direction:column; }
     .acoes-dashboard .bloco > .row, .acoes-dashboard .bloco > form { margin-top:auto; }
@@ -871,6 +876,7 @@ export function modalResultadoConsultaPagamentos(resultado: ResultadoConsultaAbe
     c.pendentes > 0
     || c.entradasMp > 0
     || c.conciliadas > 0
+    || c.semDono > 0
     || resultado.consultadas > 0
     || resultado.pagas > 0
     || resultado.falhas.length > 0;
@@ -909,6 +915,7 @@ export function modalResultadoConsultaPagamentos(resultado: ResultadoConsultaAbe
       ${intro}
       ${teveAtividade ? `<div class="consulta-resumo">${blocos}</div>` : ''}
       ${falhas}
+      ${c.semDono > 0 ? `<p class="alerta">${c.semDono === 1 ? '1 PIX sem dono. Ligue-o à cobrança nesta página.' : `${c.semDono} PIX sem dono. Ligue cada um à cobrança nesta página.`}</p>` : ''}
       <div class="acoes modal-rodape">
         <button type="button" class="secundario modal-fechar">${rotulo('fechar', 'Fechar')}</button>
       </div>
@@ -1024,10 +1031,48 @@ function contarCobrancas(quantidade: number): string {
   return quantidade === 1 ? '1 cobrança' : `${quantidade} cobranças`;
 }
 
+function referenciaPix(mpPaymentId: string, txid: string | null): string {
+  const base = txid && txid.length >= 8 ? txid : mpPaymentId;
+  if (base.length <= 14) return base;
+  return `${base.slice(0, 4)}…${base.slice(-6)}`;
+}
+
+function blocoPixSemDono(itens: PixSemDonoPainel[], csrfToken: string): string {
+  if (!itens.length) return '';
+  const cartoes = itens.map((item) => {
+    const botoes = item.cobrancas.map((cobranca) => {
+      const competencia = formatarCompetencia(cobranca.competenciaAno, cobranca.competenciaMes);
+      return `<form method="post" action="/pix-sem-dono/ligar">
+        ${csrf(csrfToken)}
+        <input type="hidden" name="mp_payment_id" value="${e(item.mpPaymentId)}">
+        <input type="hidden" name="cobranca_id" value="${e(cobranca.cobrancaId)}">
+        <button class="secundario compacto" type="submit">${rotulo('check', `Ligar a ${cobranca.nome} · ${competencia}`)}</button>
+      </form>`;
+    }).join('');
+    return `<article class="pix-sem-dono">
+      <div>
+        <strong class="dinheiro">${formatarReais(item.valorCentavos)}</strong>
+        <div class="muted pequeno">${e(formatarDataHora(item.aprovadoEm))} · <span class="codigo">${e(referenciaPix(item.mpPaymentId, item.txid))}</span></div>
+      </div>
+      <div class="pix-sem-dono-acoes">${botoes}</div>
+    </article>`;
+  }).join('');
+  return `<section class="bloco">
+    <div class="bloco-cabeca"><h2>Pix sem dono</h2></div>
+    <p class="muted">A busca achou mais de um Pix deste valor e mais de uma cobrança aberta. Escolha a cobrança. O painel não escolhe pelo nome.</p>
+    ${cartoes}
+  </section>`;
+}
+
 export function paginaDashboard(
   painel: Dashboard,
   csrfToken: string,
-  opcoes: { geracao: RascunhoMes | null; padraoGeracao: { mes: number; ano: number }; modalConsulta?: string | null },
+  opcoes: {
+    geracao: RascunhoMes | null;
+    padraoGeracao: { mes: number; ano: number };
+    modalConsulta?: string | null;
+    semDono?: PixSemDonoPainel[];
+  },
 ): string {
   const { periodo, totais } = painel;
   const inicio = formatarCompetencia(periodo.inicio.ano, periodo.inicio.mes);
@@ -1094,6 +1139,7 @@ export function paginaDashboard(
         </form>
       </section>
     </div>
+    ${blocoPixSemDono(opcoes.semDono ?? [], csrfToken)}
     <section class="bloco">
       <div class="bloco-cabeca"><h2>Atrasadas</h2>${painel.atrasadas.length ? etiqueta(contarCobrancas(painel.atrasadas.length), 'atrasada') : ''}</div>
       ${atrasadas

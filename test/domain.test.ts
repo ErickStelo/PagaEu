@@ -21,7 +21,7 @@ import { comporLinhas, itemCobreCompetencia, type ItemComposicao, type LinhaRasc
 import { planejarTrocaDeDia } from '../src/domain/dia.ts';
 import { normalizarCpf, normalizarWhatsapp } from '../src/domain/documento.ts';
 import { caminhoProibido, nomeEstaticoPermitido } from '../src/caminho.ts';
-import { casarPixNativos } from '../src/domain/conciliacao.ts';
+import { casarPixNativos, filaPixSemDono } from '../src/domain/conciliacao.ts';
 import { crc16, gerarPixCopiaECola, txidAvulsa, txidCobranca } from '../src/domain/pix.ts';
 import { lerPagamentoPixRecebido } from '../src/mercadopago.ts';
 import { hostRemotoPermitido, urlHttpRemotaPermitida } from '../src/domain/url.ts';
@@ -211,11 +211,12 @@ test('modal da consulta de cobranças resume PIX nativo e gateway', () => {
     semCanal: 0,
     falhaConfirmacao: 0,
     falhas: [],
-    conciliacao: { pendentes: 4, entradasMp: 5, conciliadas: 1, confirmacoes: 1 },
+    conciliacao: { pendentes: 4, entradasMp: 5, conciliadas: 1, confirmacoes: 1, semDono: 2 },
   });
   assert.match(html, /modal-consulta-cobrancas/);
   assert.match(html, /consulta-linha/);
   assert.match(html, /Entradas novas no extrato/);
+  assert.match(html, /2 PIX sem dono/);
   assert.match(html, /PIX consultados/);
   assert.match(html, /<strong>3<\/strong>/);
 });
@@ -315,6 +316,31 @@ test('conciliação casa TxId e depois valor único no mês', () => {
   assert.equal(pares.length, 2);
   assert.equal(pares[0]?.criterio, 'txid');
   assert.equal(pares[1]?.criterio, 'valor');
+  const pulado = casarPixNativos(pendentes, entradas, () => ({ ano: 2026, mes: 3 }), new Set(['mp-2']));
+  assert.equal(pulado.length, 1);
+  assert.equal(pulado[0]?.criterio, 'txid');
+});
+
+test('fila de PIX sem dono exige valor repetido e não chuta o que já está na fila', () => {
+  const pendentes = [
+    { pixId: 'a', cobrancaId: 'c1', pessoaId: 'p1', valorCentavos: 900, competenciaAno: 2026, competenciaMes: 12, txid: 'GUSTAVO122026' },
+    { pixId: 'b', cobrancaId: 'c2', pessoaId: 'p2', valorCentavos: 900, competenciaAno: 2026, competenciaMes: 12, txid: 'GABRIEL122026' },
+    { pixId: 'c', cobrancaId: 'c3', pessoaId: 'p3', valorCentavos: 3400, competenciaAno: 2026, competenciaMes: 12, txid: 'MARCELO122026' },
+  ];
+  const dois = [
+    { mpPaymentId: 'pg-1', valorCentavos: 900, txid: null, aprovadoEm: new Date('2026-12-05T17:53:58Z') },
+    { mpPaymentId: 'pg-2', valorCentavos: 900, txid: 'E10573521202612051753', aprovadoEm: new Date('2026-12-06T12:22:30Z') },
+  ];
+  const fila = filaPixSemDono(pendentes, dois, new Set());
+  assert.deepEqual(fila.map((item) => item.mpPaymentId), ['pg-1', 'pg-2']);
+  assert.equal(filaPixSemDono(pendentes, [dois[0]!], new Set()).length, 0);
+  const restante = filaPixSemDono(
+    [pendentes[1]!],
+    [dois[1]!],
+    new Set(['pg-2']),
+  );
+  assert.deepEqual(restante.map((item) => item.mpPaymentId), ['pg-2']);
+  assert.equal(filaPixSemDono([], [dois[1]!], new Set(['pg-2'])).length, 0);
 });
 
 test('parser do Mercado Pago ignora PIX não aprovado e não-PIX', () => {

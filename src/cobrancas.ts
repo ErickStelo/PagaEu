@@ -1189,6 +1189,7 @@ export type ResultadoConsultaAbertas = {
     entradasMp: number;
     conciliadas: number;
     confirmacoes: number;
+    semDono: number;
   };
 };
 
@@ -1201,7 +1202,7 @@ export async function consultarCobrancasAbertas(app: App, agora = app.clock()): 
     semCanal: 0,
     falhaConfirmacao: 0,
     falhas: [],
-    conciliacao: { pendentes: 0, entradasMp: 0, conciliadas: 0, confirmacoes: 0 },
+    conciliacao: { pendentes: 0, entradasMp: 0, conciliadas: 0, confirmacoes: 0, semDono: 0 },
   };
   try {
     const nativo = await conciliarPixNativos(app, agora);
@@ -1210,6 +1211,7 @@ export async function consultarCobrancasAbertas(app: App, agora = app.clock()): 
       entradasMp: nativo.consultadas,
       conciliadas: nativo.conciliadas,
       confirmacoes: nativo.confirmacoes,
+      semDono: nativo.semDono,
     };
     resultado.pagas += nativo.conciliadas;
     resultado.confirmacoes += nativo.confirmacoes;

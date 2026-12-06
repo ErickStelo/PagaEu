@@ -194,7 +194,7 @@ export async function limpar(): Promise<void> {
   const { reiniciarLimites } = await import('../src/limites.ts');
   reiniciarLimites();
   await atual.pool.query(`TRUNCATE TABLE
-    evento_pagamento, envio, pix, linha_cobranca, cobranca, item, codigo_login, sessao, agendamento, pessoa, template, configuracao
+    evento_pagamento, envio, pix_sem_dono, pix, linha_cobranca, cobranca, item, codigo_login, sessao, agendamento, pessoa, template, configuracao
     RESTART IDENTITY CASCADE`);
   await semearModelos(atual.pool);
   await semearAdmin(atual.pool, atual.env);
@@ -211,7 +211,11 @@ export async function limpar(): Promise<void> {
       smtp_criptografia = 'starttls',
       evolution_url = 'http://evolution.example',
       evolution_instance = 'pagaeu',
-      evolution_api_key = 'chave-super-secreta'
+      evolution_api_key = 'chave-super-secreta',
+      pix_provedor = 'nativo',
+      pix_chave = 'erick@example.com',
+      pix_recebedor = 'Erick Vinicius Stelo',
+      pix_cidade = 'Passo Fundo'
      WHERE id = 1`,
   );
   mp.reset();
