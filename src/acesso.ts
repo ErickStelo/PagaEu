@@ -39,8 +39,8 @@ type ConfigLogin = {
 };
 
 const AVISO_LOGIN = 'Usuário ou senha inválidos.';
-const TEXTO_WHATSAPP = (codigo: string) =>
-  `Seu código de acesso PagaEu é ${codigo}. Vale 10 minutos e só pode ser usado uma vez.`;
+const TEXTO_WHATSAPP =
+  'Seu código de acesso do PagaEu chega na mensagem seguinte. Vale 10 minutos e só pode ser usado uma vez.';
 const TEXTO_EMAIL = (codigo: string) =>
   `Seu código de acesso é ${codigo}. Ele vale por 10 minutos e só pode ser usado uma vez.`;
 
@@ -128,8 +128,11 @@ async function enviarCodigo(
 ): Promise<{ ok: true; canal: CanalCodigo } | { ok: false; aviso: string }> {
   const telefone = config.telefone_2fa ? normalizarWhatsapp(config.telefone_2fa) : null;
   if (telefone) {
-    const whatsapp = await app.evolution.enviarTexto(telefone, TEXTO_WHATSAPP(codigo));
-    if (whatsapp.ok) return { ok: true, canal: 'whatsapp' };
+    const explicacao = await app.evolution.enviarTexto(telefone, TEXTO_WHATSAPP);
+    if (explicacao.ok) {
+      const whatsapp = await app.evolution.enviarTexto(telefone, codigo);
+      if (whatsapp.ok) return { ok: true, canal: 'whatsapp' };
+    }
   }
   const smtp = await carregarSmtp(app.pool);
   const envio = await app.correio.enviar(smtp, {

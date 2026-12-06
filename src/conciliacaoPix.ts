@@ -9,6 +9,7 @@ import {
   type EntradaPixRecebida,
   type PixPendenteConciliacao,
 } from './domain/conciliacao.ts';
+import { normalizarWhatsapp } from './domain/documento.ts';
 import { formatarReais } from './domain/money.ts';
 import { txidCobranca } from './domain/pix.ts';
 import type { PixRecebidoMp } from './gateways.ts';
@@ -173,6 +174,8 @@ async function conciliarDentro(app: App, agora: Date): Promise<ResultadoConcilia
   resultado.pendentes = pendentes.length;
   if (!pendentes.length) {
     await gravarFila(app, [], agora);
+    const falhaAviso = await avisarPixSemDono(app, []);
+    if (falhaAviso) resultado.falhas.push(falhaAviso);
     return resultado;
   }
 
@@ -228,9 +231,49 @@ async function conciliarDentro(app: App, agora: Date): Promise<ResultadoConcilia
   const entradasRestantes = entradas.filter((entrada) => !pagamentosLiquidados.has(entrada.mpPaymentId));
   const fila = filaPixSemDono(pendentesRestantes, entradasRestantes, idsNaFila);
   await gravarFila(app, fila, agora);
+  const falhaAviso = await avisarPixSemDono(app, fila);
+  if (falhaAviso) resultado.falhas.push(falhaAviso);
   resultado.semDono = fila.length;
   await marcarConciliacaoPix(app.pool, fim);
   return resultado;
+}
+
+function textoAvisoPixSemDono(fila: EntradaPixRecebida[]): string {
+  const quantidade = fila.length;
+  const valores = fila.map((entrada) => formatarReais(entrada.valorCentavos)).join(', ');
+  const verbo = quantidade === 1 ? 'precisa' : 'precisam';
+  return `PagaEu: ${quantidade} Pix sem dono ${verbo} de conciliação manual (${valores}). Abra o painel e ligue cada um à cobrança. O painel não escolhe pelo nome.`;
+}
+
+function chaveConjuntoPixSemDono(fila: EntradaPixRecebida[]): string {
+  return fila.map((entrada) => entrada.mpPaymentId).sort().join('\n');
+}
+
+async function avisarPixSemDono(app: App, fila: EntradaPixRecebida[]): Promise<string | null> {
+  const chave = chaveConjuntoPixSemDono(fila);
+  const linhas = await consultar<{ pix_sem_dono_aviso: string | null; telefone_2fa: string | null }>(
+    app.pool,
+    'SELECT pix_sem_dono_aviso, telefone_2fa FROM configuracao WHERE id = 1',
+  );
+  const atual = linhas[0];
+  if (!atual) return null;
+  if (!chave) {
+    if (atual.pix_sem_dono_aviso) {
+      await app.pool.query('UPDATE configuracao SET pix_sem_dono_aviso = NULL WHERE id = 1');
+    }
+    return null;
+  }
+  if (atual.pix_sem_dono_aviso === chave) return null;
+  const telefone = atual.telefone_2fa ? normalizarWhatsapp(atual.telefone_2fa) : null;
+  if (!telefone) return null;
+  try {
+    const envio = await app.evolution.enviarTexto(telefone, textoAvisoPixSemDono(fila));
+    if (!envio.ok) return 'Não foi possível avisar o Pix sem dono no WhatsApp.';
+  } catch (erro) {
+    return mensagemErro(erro);
+  }
+  await app.pool.query('UPDATE configuracao SET pix_sem_dono_aviso = $1 WHERE id = 1', [chave]);
+  return null;
 }
 
 export async function conciliarPixNativos(app: App, agora = app.clock()): Promise<ResultadoConciliacaoNativa> {

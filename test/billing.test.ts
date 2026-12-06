@@ -327,6 +327,73 @@ test('dois Pix do mesmo valor ficam sem dono até o clique na cobrança', async 
   assert.equal(outroValor.ok, false);
 });
 
+test('Pix sem dono avisa o WhatsApp do 2FA uma vez por conjunto', async () => {
+  await usarPixNativo('erick@example.com');
+  await app().pool.query('UPDATE configuracao SET telefone_2fa = NULL WHERE id = 1');
+  fixar(sp(2026, 12, 6, 14));
+  async function pessoaDe(nome: string, email: string, whatsapp: string): Promise<string> {
+    const pessoa = await criarPessoa(app(), { nome, email, whatsapp, diaCobranca: 5 });
+    if (!pessoa.ok) throw new Error(pessoa.aviso);
+    const item = await salvarItem(app(), pessoa.id, null, {
+      descricao: 'Mensalidade',
+      valorCentavos: 900,
+      inicioAno: 2026,
+      inicioMes: 12,
+      fimAno: 2026,
+      fimMes: 12,
+    });
+    if (!item.ok) throw new Error(item.aviso);
+    return pessoa.id;
+  }
+  function avisosDono(): { number: string; text: string }[] {
+    return evolution.enviados.filter((item) => item.number === '5511999887766');
+  }
+  const ritaId = await pessoaDe('Rita', 'rita-aviso@example.com', '11930005555');
+  const saraId = await pessoaDe('Sara', 'sara-aviso@example.com', '11930006666');
+  const rita = exigir(await gerarCobranca(app(), ritaId, 2026, 12, 'manual', agora));
+  const sara = exigir(await gerarCobranca(app(), saraId, 2026, 12, 'manual', agora));
+  evolution.enviados.length = 0;
+  mp.entradasPix = [
+    { id: 'mp-a', valorCentavos: 900, txid: null, dateApproved: sp(2026, 12, 6, 8) },
+    { id: 'mp-b', valorCentavos: 900, txid: null, dateApproved: sp(2026, 12, 6, 9) },
+  ];
+  const semTelefone = await conciliarPixNativos(app(), agora);
+  assert.equal(semTelefone.semDono, 2);
+  assert.equal(avisosDono().length, 0);
+
+  await app().pool.query(`UPDATE configuracao SET telefone_2fa = '5511999887766' WHERE id = 1`);
+  const comTelefone = await conciliarPixNativos(app(), agora);
+  assert.equal(comTelefone.semDono, 2);
+  assert.equal(avisosDono().length, 1);
+  assert.match(avisosDono()[0]?.text ?? '', /2 Pix sem dono precisam de conciliação manual/);
+  assert.equal((avisosDono()[0]?.text ?? '').includes('Rita'), false);
+  assert.equal((avisosDono()[0]?.text ?? '').includes('Sara'), false);
+
+  const repetida = await conciliarPixNativos(app(), agora);
+  assert.equal(repetida.semDono, 2);
+  assert.equal(avisosDono().length, 1);
+
+  mp.entradasPix.push({ id: 'mp-c', valorCentavos: 900, txid: null, dateApproved: sp(2026, 12, 6, 13) });
+  const ampliada = await conciliarPixNativos(app(), agora);
+  assert.equal(ampliada.semDono, 3);
+  assert.equal(avisosDono().length, 2);
+
+  assert.equal((await ligarPixSemDono(app(), 'mp-a', rita.cobrancaId, agora)).ok, true);
+  evolution.falhar = true;
+  const falhou = await conciliarPixNativos(app(), agora);
+  assert.equal(falhou.falhas.some((falha) => falha.includes('WhatsApp')), true);
+  assert.equal(avisosDono().length, 2);
+  evolution.falhar = false;
+  const deNovo = await conciliarPixNativos(app(), agora);
+  assert.equal(deNovo.falhas.length, 0);
+  assert.equal(avisosDono().length, 3);
+
+  assert.equal((await ligarPixSemDono(app(), 'mp-b', sara.cobrancaId, agora)).ok, true);
+  const vazia = await conciliarPixNativos(app(), agora);
+  assert.equal(vazia.semDono, 0);
+  assert.equal(avisosDono().length, 3);
+});
+
 test('Pix sem dono suspende aviso e reenvio até sobrar cobrança sem esse Pix', async () => {
   await usarPixNativo('erick@example.com');
   fixar(sp(2026, 6, 1));
